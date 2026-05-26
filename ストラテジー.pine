@@ -29,7 +29,7 @@ grp_filter  = "フィルター設定"
 grp_display = "表示設定"
 
 i_nappin_interval = input.float(1.0,  "ナンピン間隔 (pips)",         group = grp_entry, minval = 0.1, step = 0.1)
-i_max_entries     = input.int  (6,    "最大エントリー数（初回含む）", group = grp_entry, minval = 1,  maxval = 6)
+i_max_entries     = input.int  (3,    "最大エントリー数（初回+ナンピン数、初期値3）", group = grp_entry, minval = 1,  maxval = 6)
 i_first_offset    = input.float(6.0,  "初回エントリー距離 (pips)",    group = grp_entry, minval = 1.0, step = 0.1)
 
 i_tp_1to4 = input.float(5.0,  "利確幅: ポジション1〜4本 (pips)", group = grp_tp, minval = 0.1, step = 0.1)

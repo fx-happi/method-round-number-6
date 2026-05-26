@@ -1,0 +1,628 @@
+// This source code is subject to the terms of the Mozilla Public License 2.0
+// © Raunan6 Strategy - Round Number 6-Layer Reversal
+// 手法名: ラウナン6（Round Number 6-Layer Reversal）
+// 概要: ラウンドナンバー（キリ番）の6pips手前から最大6回ナンピンする逆張りスキャルピング
+
+//@version=5
+strategy(
+     title                   = "ラウナン6 | Round Number Reversal Strategy",
+     shorttitle              = "Raunan6",
+     overlay                 = true,
+     initial_capital         = 100000,
+     currency                = currency.JPY,
+     default_qty_type        = strategy.fixed,
+     default_qty_value       = 10000,
+     commission_type         = strategy.commission.cash_per_contract,
+     commission_value        = 0.002,
+     pyramiding              = 6,
+     calc_on_every_tick      = true,
+     process_orders_on_close = true
+     )
+
+// =====================================================================
+// ■ INPUT パラメータ
+// =====================================================================
+grp_entry   = "エントリー設定"
+grp_tp      = "利確設定 (pips)"
+grp_sl      = "損切り設定 (pips)"
+grp_filter  = "フィルター設定"
+grp_display = "表示設定"
+
+i_nappin_interval = input.float(1.0,  "ナンピン間隔 (pips)",         group = grp_entry, minval = 0.1, step = 0.1)
+i_max_entries     = input.int  (3,    "最大エントリー数（初回+ナンピン数、初期値3）", group = grp_entry, minval = 1,  maxval = 6)
+i_first_offset    = input.float(6.0,  "初回エントリー距離 (pips)",    group = grp_entry, minval = 1.0, step = 0.1)
+
+i_tp_1to4 = input.float(5.0,  "利確幅: ポジション1〜4本 (pips)", group = grp_tp, minval = 0.1, step = 0.1)
+i_tp_5    = input.float(10.0, "利確幅: ポジション5本 (pips)",    group = grp_tp, minval = 0.1, step = 0.1)
+i_tp_6    = input.float(20.0, "利確幅: ポジション6本 (pips)",    group = grp_tp, minval = 0.1, step = 0.1)
+
+i_sl_pips = input.float(1.0, "損切り幅: キリ番抜け (pips)", group = grp_sl, minval = 0.1, step = 0.1)
+
+i_session_start_hour = input.int(9,  "取引時間: 開始時刻 (時)", group = grp_filter, minval = 0, maxval = 23)
+i_session_start_min  = input.int(0,  "取引時間: 開始分",         group = grp_filter, minval = 0, maxval = 59)
+i_session_end_hour   = input.int(21, "取引時間: 終了時刻 (時)", group = grp_filter, minval = 0, maxval = 23)
+i_session_end_min    = input.int(0,  "取引時間: 終了分",         group = grp_filter, minval = 0, maxval = 59)
+i_open_skip_min      = input.int(5,  "オープン後スキップ分数",   group = grp_filter, minval = 0)
+i_night_start_hour   = input.int(3,  "深夜回避: 開始時刻 (時)", group = grp_filter, minval = 0, maxval = 23)
+i_night_end_hour     = input.int(4,  "深夜回避: 終了時刻 (時)", group = grp_filter, minval = 0, maxval = 23)
+
+i_show_rn_lines     = input.bool(true,  "ラウンドナンバー水平線を表示", group = grp_display)
+i_rn_range          = input.int(5,      "表示するキリ番の範囲 (±N円)",  group = grp_display, minval = 1, maxval = 20)
+i_show_entry_labels = input.bool(true,  "エントリー/決済ラベルを表示",  group = grp_display)
+i_show_table        = input.bool(true,  "状態テーブルを表示",            group = grp_display)
+i_show_debug        = input.bool(false, "デバッグラベルを表示",          group = grp_display)
+
+// =====================================================================
+// ■ 定数・変換
+// =====================================================================
+var float PIP = 0.01
+
+pip_to_price(_pips) =>
+    _pips * PIP
+
+// =====================================================================
+// ■ ラウンドナンバー判定
+// =====================================================================
+get_upper_rn(_price) =>
+    math.ceil(_price)
+
+get_lower_rn(_price) =>
+    math.floor(_price)
+
+// =====================================================================
+// ■ フィルター関数
+// =====================================================================
+in_session() =>
+    _h     = hour(time, "Asia/Tokyo")
+    _m     = minute(time, "Asia/Tokyo")
+    _cur   = _h * 60 + _m
+    _start = i_session_start_hour * 60 + i_session_start_min
+    _end   = i_session_end_hour   * 60 + i_session_end_min
+    _cur >= _start and _cur < _end
+
+in_night_filter() =>
+    _h = hour(time, "Asia/Tokyo")
+    _h >= i_night_start_hour and _h < i_night_end_hour
+
+near_open() =>
+    _h     = hour(time, "Asia/Tokyo")
+    _m     = minute(time, "Asia/Tokyo")
+    _cur   = _h * 60 + _m
+    _start = i_session_start_hour * 60 + i_session_start_min
+    _cur >= _start and _cur < _start + i_open_skip_min
+
+entry_filter_ok() =>
+    in_session() and not in_night_filter() and not near_open()
+
+nappin_filter_ok() =>
+    not in_night_filter()
+
+// =====================================================================
+// ■ TP・SL価格計算
+// =====================================================================
+calc_tp_price(_count, _nearest_entry, _first_entry, _dir) =>
+    float _tp = na
+    if _count >= 1 and _count <= 4
+        _tp := _first_entry + _dir * pip_to_price(i_tp_1to4)
+    else if _count == 5
+        _tp := _first_entry + _dir * pip_to_price(i_tp_5)
+    else if _count == 6
+        _tp := _nearest_entry + _dir * pip_to_price(i_tp_6)
+    _tp
+
+calc_sl_price(_rn, _dir) =>
+    _rn - _dir * pip_to_price(i_sl_pips)
+
+// =====================================================================
+// ■ ストラテジー状態変数
+// =====================================================================
+var float state_entry_price_base    = na  // 初回EP
+var float state_nearest_entry_price = na  // 最近接EP
+var int   state_entry_count         = 0   // エントリー数
+var int   state_direction           = 0   // 1=ロング, -1=ショート
+var float state_target_rn           = na  // 対象キリ番
+
+// ナンピン管理
+// next_index: 次に狙うナンピンのインデックス（1=2本目, 2=3本目...）
+// reached:    最後に到達・実行したナンピンライン価格
+var int   state_nappin_next_index   = 0
+var float state_nappin_reached      = na
+
+// 最後にエントリー（初回 or ナンピン）が発生したバーのインデックス
+// → 同一バーでの重複ナンピンを防ぐ
+var int   state_last_entry_bar      = -1
+
+var array<float> used_rn_today      = array.new_float(0)  // 当日エントリー済みキリ番
+var array<float> attacked_rn_today  = array.new_float(0)  // 当日アタック済みキリ番（通過含む）
+var array<float> prev_day_touched   = array.new_float(0)  // 前日アタック済みキリ番
+var int          current_day        = 0
+
+// =====================================================================
+// ■ 日付リセット処理
+// =====================================================================
+today_date = dayofmonth(time, "Asia/Tokyo") * 10000 + month(time, "Asia/Tokyo") * 100 + year(time, "Asia/Tokyo")
+
+if today_date != current_day
+    // 前日のアタック済みラインを引き継ぐ
+    array.clear(prev_day_touched)
+    _sz1 = array.size(used_rn_today)
+    if _sz1 > 0
+        for _i = 0 to _sz1 - 1
+            array.push(prev_day_touched, array.get(used_rn_today, _i))
+    _sz2 = array.size(attacked_rn_today)
+    if _sz2 > 0
+        for _i = 0 to _sz2 - 1
+            _v = array.get(attacked_rn_today, _i)
+            // prev_day_touchedに未登録なら追加
+            _already = false
+            _sz3 = array.size(prev_day_touched)
+            if _sz3 > 0
+                for _j = 0 to _sz3 - 1
+                    if math.abs(array.get(prev_day_touched, _j) - _v) < 0.001
+                        _already := true
+            if not _already
+                array.push(prev_day_touched, _v)
+    array.clear(used_rn_today)
+    array.clear(attacked_rn_today)
+    current_day := today_date
+
+// =====================================================================
+// ■ フィルター: 前日アタック済み / 当日使用済みチェック
+// =====================================================================
+was_touched_prev_day(_rn) =>
+    _result = false
+    _sz = array.size(prev_day_touched)
+    if _sz > 0
+        for _i = 0 to _sz - 1
+            if math.abs(array.get(prev_day_touched, _i) - _rn) < 0.001
+                _result := true
+    _result
+
+was_used_today(_rn) =>
+    _result = false
+    _sz = array.size(used_rn_today)
+    if _sz > 0
+        for _i = 0 to _sz - 1
+            if math.abs(array.get(used_rn_today, _i) - _rn) < 0.001
+                _result := true
+    _result
+
+was_attacked_today(_rn) =>
+    _result = false
+    _sz = array.size(attacked_rn_today)
+    if _sz > 0
+        for _i = 0 to _sz - 1
+            if math.abs(array.get(attacked_rn_today, _i) - _rn) < 0.001
+                _result := true
+    _result
+
+// =====================================================================
+// ■ 前日日足タッチ記録
+// =====================================================================
+var float daily_high_track = na
+var float daily_low_track  = na
+
+if timeframe.change("D")
+    if not na(daily_high_track)
+        _rn_h = float(math.round(daily_high_track))
+        _rn_l = float(math.round(daily_low_track))
+        if math.abs(_rn_h - daily_high_track) < 0.1
+            if not was_touched_prev_day(_rn_h)
+                array.push(prev_day_touched, _rn_h)
+        if math.abs(_rn_l - daily_low_track) < 0.1
+            if not was_touched_prev_day(_rn_l)
+                array.push(prev_day_touched, _rn_l)
+    daily_high_track := high
+    daily_low_track  := low
+else
+    daily_high_track := na(daily_high_track) ? high : math.max(daily_high_track, high)
+    daily_low_track  := na(daily_low_track)  ? low  : math.min(daily_low_track,  low)
+
+// =====================================================================
+// ■ 当日アタック済みキリ番の記録（毎バー実行）
+// 価格がキリ番ぴったりに到達または突き抜けた場合に記録
+// =====================================================================
+_cur_upper_rn = float(get_upper_rn(high))
+_cur_lower_rn = float(get_lower_rn(low))
+
+// highが上のキリ番（.00）に到達した場合
+if high >= _cur_upper_rn
+    if not was_attacked_today(_cur_upper_rn) and not was_touched_prev_day(_cur_upper_rn)
+        array.push(attacked_rn_today, _cur_upper_rn)
+
+// lowが下のキリ番（.00）に到達した場合
+if low <= _cur_lower_rn
+    if not was_attacked_today(_cur_lower_rn) and not was_touched_prev_day(_cur_lower_rn)
+        array.push(attacked_rn_today, _cur_lower_rn)
+
+// =====================================================================
+// ■ ポジションクローズ検知による状態リセット
+// =====================================================================
+var int prev_pos_sign = 0
+cur_pos_sign = strategy.position_size > 0 ? 1 : strategy.position_size < 0 ? -1 : 0
+
+if prev_pos_sign != 0 and cur_pos_sign == 0
+    state_entry_count         := 0
+    state_direction           := 0
+    state_target_rn           := na
+    state_entry_price_base    := na
+    state_nearest_entry_price := na
+    state_nappin_next_index   := 0
+    state_nappin_reached      := na
+    state_last_entry_bar      := -1
+
+prev_pos_sign := cur_pos_sign
+
+// =====================================================================
+// ■ デバッグ: エントリー判定詳細（常時表示 / ノーポジ時のみ）
+// =====================================================================
+if i_show_debug and strategy.position_size == 0
+    _dbg_upper_rn  = get_upper_rn(high)
+    _dbg_lower_rn  = get_lower_rn(low)
+    _dbg_st        = float(_dbg_upper_rn) - pip_to_price(i_first_offset)
+    _dbg_lt        = float(_dbg_lower_rn) + pip_to_price(i_first_offset)
+    _dbg_s_trig    = high >= _dbg_st and low < _dbg_st
+    _dbg_l_trig    = low  <= _dbg_lt and high > _dbg_lt
+    _dbg_sess      = entry_filter_ok()
+    label.new(bar_index, high + pip_to_price(12),
+         "DBG H=" + str.tostring(high, "#.000") + " L=" + str.tostring(low, "#.000") +
+         "\nupRN=" + str.tostring(float(_dbg_upper_rn), "#.00") +
+         " loRN=" + str.tostring(float(_dbg_lower_rn), "#.00") +
+         "\nST=" + str.tostring(_dbg_st, "#.000") +
+         " LT=" + str.tostring(_dbg_lt, "#.000") +
+         "\nS触=" + str.tostring(_dbg_s_trig) +
+         " L触=" + str.tostring(_dbg_l_trig) +
+         " Sess=" + str.tostring(_dbg_sess),
+         color     = color.new(color.navy, 30),
+         textcolor = color.white,
+         style     = label.style_label_down,
+         size      = size.tiny)
+
+// =====================================================================
+// ■ 新規エントリー判定（ノーポジ時のみ）
+// =====================================================================
+if strategy.position_size == 0 and entry_filter_ok()
+    // ショート: highが上のキリ番に近づいてきた場合
+    //   → highを基準にキリ番を計算（高値がどのキリ番に近いか）
+    _upper_rn      = get_upper_rn(high)
+    _short_trigger = float(_upper_rn) - pip_to_price(i_first_offset)
+
+    // ロング: lowが下のキリ番に近づいてきた場合
+    //   → lowを基準にキリ番を計算（安値がどのキリ番に近いか）
+    _lower_rn      = get_lower_rn(low)
+    _long_trigger  = float(_lower_rn) + pip_to_price(i_first_offset)
+
+    // ショート: highがトリガーに到達、かつlowはトリガー未満（バー内クロス）
+    _short_triggered = high >= _short_trigger and low < _short_trigger
+    // ロング: lowがトリガーに到達、かつhighはトリガー超（バー内クロス）
+    _long_triggered  = low  <= _long_trigger  and high > _long_trigger
+
+    if _short_triggered
+        _rn = float(_upper_rn)  // highベースで算出した上のキリ番
+        // 前日アタック済み・当日エントリー済み・当日アタック済みをすべてチェック
+        _filter_ok = not was_touched_prev_day(_rn) and not was_used_today(_rn) and not was_attacked_today(_rn)
+        if _filter_ok
+            strategy.entry(
+                 id        = "S1",
+                 direction = strategy.short,
+                 qty       = 10000,
+                 comment   = "【ショート初回】キリ番=" + str.tostring(_rn, "#.00") +
+                             " EP=" + str.tostring(_short_trigger, "#.000") + " (6pips手前)"
+                 )
+            state_direction           := -1
+            state_target_rn           := _rn
+            state_entry_count         := 1
+            state_entry_price_base    := _short_trigger
+            state_nearest_entry_price := _short_trigger
+            state_nappin_reached      := _short_trigger   // 初回EP = 到達済みとして記録
+            state_nappin_next_index   := 1                // 次は index=1（2本目）
+            state_last_entry_bar      := bar_index        // このバーでは追加ナンピンしない
+            array.push(used_rn_today, _rn)
+            if i_show_entry_labels
+                label.new(bar_index, high + pip_to_price(3),
+                     "▼ S1\n" + str.tostring(_short_trigger, "#.000"),
+                     color = color.new(color.red, 20), textcolor = color.white,
+                     style = label.style_label_down, size = size.small)
+
+    if _long_triggered
+        _rn = float(_lower_rn)  // lowベースで算出した下のキリ番
+        // 前日アタック済み・当日エントリー済み・当日アタック済みをすべてチェック
+        _filter_ok = not was_touched_prev_day(_rn) and not was_used_today(_rn) and not was_attacked_today(_rn)
+        if _filter_ok
+            strategy.entry(
+                 id        = "L1",
+                 direction = strategy.long,
+                 qty       = 10000,
+                 comment   = "【ロング初回】キリ番=" + str.tostring(_rn, "#.00") +
+                             " EP=" + str.tostring(_long_trigger, "#.000") + " (6pips手前)"
+                 )
+            state_direction           := 1
+            state_target_rn           := _rn
+            state_entry_count         := 1
+            state_entry_price_base    := _long_trigger
+            state_nearest_entry_price := _long_trigger
+            state_nappin_reached      := _long_trigger
+            state_nappin_next_index   := 1
+            state_last_entry_bar      := bar_index        // このバーでは追加ナンピンしない
+            array.push(used_rn_today, _rn)
+            if i_show_entry_labels
+                label.new(bar_index, low - pip_to_price(3),
+                     "▲ L1\n" + str.tostring(_long_trigger, "#.000"),
+                     color = color.new(color.green, 20), textcolor = color.white,
+                     style = label.style_label_up, size = size.small)
+
+// =====================================================================
+// ■ ポジション保有中: SL / TP / ナンピン（エントリーブロックと完全分離）
+// =====================================================================
+// ★ state_entry_count > 0 をメインガードとし、
+//    position_size の判定は行わない
+//    （position_sizeはバー内の更新タイミングにより信頼できない場合がある）
+if state_entry_count > 0 and not na(state_target_rn)
+    _dir           = state_direction
+    _rn            = state_target_rn
+    _count         = state_entry_count
+    _first_entry   = state_entry_price_base
+    _nearest_entry = state_nearest_entry_price
+
+    // ---------- SL判定 ----------
+    _sl_price = calc_sl_price(_rn, _dir)
+    _sl_hit   = false
+    if _dir == -1
+        _sl_hit := high >= _sl_price
+    else
+        _sl_hit := low <= _sl_price
+
+    if _sl_hit
+        strategy.close_all(
+             comment = "【損切り】キリ番=" + str.tostring(_rn, "#.00") +
+                       " SL=" + str.tostring(_sl_price, "#.000") +
+                       " | 本数=" + str.tostring(_count)
+             )
+        if i_show_entry_labels
+            label.new(bar_index,
+                 _dir == -1 ? high + pip_to_price(2) : low - pip_to_price(2),
+                 "✕ SL\n" + str.tostring(_sl_price, "#.000"),
+                 color = color.new(color.red, 0), textcolor = color.white,
+                 style = _dir == -1 ? label.style_label_down : label.style_label_up,
+                 size  = size.small)
+
+    else
+        // ---------- TP判定 ----------
+        _tp_price = calc_tp_price(_count, _nearest_entry, _first_entry, _dir)
+        _tp_hit   = false
+        if not na(_tp_price)
+            if _dir == -1
+                _tp_hit := low <= _tp_price
+            else
+                _tp_hit := high >= _tp_price
+
+        if _tp_hit
+            _tp_rule = _count <= 4 ? "1〜4本TP(+" + str.tostring(i_tp_1to4, "#.0") + "pips)" :
+                       _count == 5 ? "5本TP(+"    + str.tostring(i_tp_5,    "#.0") + "pips)" :
+                                     "6本TP(+"    + str.tostring(i_tp_6,    "#.0") + "pips)"
+            strategy.close_all(
+                 comment = "【利確】" + _tp_rule +
+                           " | TP=" + str.tostring(_tp_price, "#.000") +
+                           " | 本数=" + str.tostring(_count)
+                 )
+            // 利確済みのキリ番を当日アタック済みに記録（同日再エントリー防止）
+            if not was_attacked_today(_rn)
+                array.push(attacked_rn_today, _rn)
+            if i_show_entry_labels
+                label.new(bar_index,
+                     _dir == -1 ? low - pip_to_price(2) : high + pip_to_price(2),
+                     "✓ TP\n" + str.tostring(_tp_price, "#.000"),
+                     color = color.new(color.green, 0), textcolor = color.white,
+                     style = _dir == -1 ? label.style_label_up : label.style_label_down,
+                     size  = size.small)
+
+        // ---------- ナンピン判定 ----------
+        // ナンピンラインは「初回EP を基準に、キリ番方向へ index*1pip」の固定ライン
+        // ショート: キリ番は上方向 → 初回EP + index*pip (上へ)
+        // ロング:   キリ番は下方向 → 初回EP - index*pip (下へ)
+        // _dir=-1(ショート)の場合、キリ番方向は+なので符号は (-_dir) = +1
+        // ナンピンは前バーでエントリーが確定してから（同一バーの重複防止）
+        else if _count < i_max_entries and state_nappin_next_index > 0 and not na(_first_entry) and bar_index > state_last_entry_bar
+            // キリ番方向係数: ショート=+1, ロング=-1
+            _rn_dir = -_dir
+            // 次のナンピン対象ライン価格（固定値）
+            _next_line_price = _first_entry + _rn_dir * pip_to_price(i_nappin_interval * float(state_nappin_next_index))
+
+            // デバッグ: 次ナンピン価格・各条件をラベルで確認
+            if i_show_debug
+                _dbg_tp   = calc_tp_price(_count, _nearest_entry, _first_entry, _dir)
+                _dbg_bar_ok  = bar_index > state_last_entry_bar
+                _dbg_cnt_ok  = _count < i_max_entries
+                _dbg_reach_ok = _dir == -1 ? _next_line_price > state_nappin_reached : _next_line_price < state_nappin_reached
+                _dbg_hit_ok  = _dir == -1 ? high >= _next_line_price : low <= _next_line_price
+                label.new(bar_index, high + pip_to_price(8),
+                     "▶next=" + str.tostring(_next_line_price, "#.000") +
+                     " H=" + str.tostring(high, "#.000") +
+                     "\nreached=" + str.tostring(state_nappin_reached, "#.000") +
+                     " cnt=" + str.tostring(_count) + "/" + str.tostring(i_max_entries) +
+                     "\nTP=" + str.tostring(_dbg_tp, "#.000") +
+                     " lastBar=" + str.tostring(state_last_entry_bar) + " cur=" + str.tostring(bar_index) +
+                     "\nbarOK=" + str.tostring(_dbg_bar_ok) +
+                     " cntOK=" + str.tostring(_dbg_cnt_ok) +
+                     " reachOK=" + str.tostring(_dbg_reach_ok) +
+                     " hitOK=" + str.tostring(_dbg_hit_ok),
+                     color = color.new(color.purple, 30), textcolor = color.white,
+                     style = label.style_label_down, size = size.tiny)
+
+            _nappin_triggered = false
+            if _dir == -1
+                // ショート: highが次ラインに到達 かつ 未到達ライン（reachedより上）
+                if high >= _next_line_price and _next_line_price > state_nappin_reached
+                    _nappin_triggered := true
+            else
+                // ロング: lowが次ラインに到達 かつ 未到達ライン（reachedより下）
+                if low <= _next_line_price and _next_line_price < state_nappin_reached
+                    _nappin_triggered := true
+
+            if _nappin_triggered and nappin_filter_ok()
+                _new_count = _count + 1
+                _entry_id  = _dir == -1 ? "S" + str.tostring(_new_count) : "L" + str.tostring(_new_count)
+                _entry_dir = _dir == -1 ? strategy.short : strategy.long
+                _remaining = i_first_offset - float(state_nappin_next_index) * i_nappin_interval
+
+                // pyramiding=6 設定により、strategy.entryで既存ポジションに追加可能
+                strategy.entry(
+                     id        = _entry_id,
+                     direction = _entry_dir,
+                     qty       = 10000,
+                     comment   = "【ナンピン" + str.tostring(_new_count) + "本目】" +
+                                 "EP=" + str.tostring(_next_line_price, "#.000") +
+                                 " | キリ番=" + str.tostring(_rn, "#.00") +
+                                 " | 残り" + str.tostring(_remaining, "#.0") + "pips"
+                     )
+                state_entry_count         := _new_count
+                state_nearest_entry_price := _next_line_price
+                state_nappin_reached      := _next_line_price
+                state_nappin_next_index   := state_nappin_next_index + 1
+                state_last_entry_bar      := bar_index  // このバーでの追加ナンピン禁止
+
+                if i_show_entry_labels
+                    _lbl_y   = _dir == -1 ? _next_line_price + pip_to_price(2) : _next_line_price - pip_to_price(2)
+                    _lbl_sty = _dir == -1 ? label.style_label_down : label.style_label_up
+                    _lbl_col = _dir == -1 ? color.new(color.orange, 20) : color.new(color.lime, 20)
+                    label.new(bar_index, _lbl_y,
+                         "+" + str.tostring(_new_count) + "\n" + str.tostring(_next_line_price, "#.000"),
+                         color = _lbl_col, textcolor = color.white,
+                         style = _lbl_sty, size = size.tiny)
+
+// =====================================================================
+// ■ TP・SL水平線の描画
+// =====================================================================
+var ln_tp = line.new(na, na, na, na)
+var ln_sl = line.new(na, na, na, na)
+
+if state_entry_count > 0 and not na(state_target_rn)
+    _tp_draw = calc_tp_price(state_entry_count, state_nearest_entry_price, state_entry_price_base, state_direction)
+    _sl_draw = calc_sl_price(state_target_rn, state_direction)
+
+    if not na(_tp_draw)
+        line.delete(ln_tp)
+        ln_tp := line.new(
+             bar_index - 1, _tp_draw, bar_index, _tp_draw,
+             color  = color.new(color.green, 30),
+             width  = 2,
+             style  = line.style_dashed,
+             extend = extend.right)
+
+    if not na(_sl_draw)
+        line.delete(ln_sl)
+        ln_sl := line.new(
+             bar_index - 1, _sl_draw, bar_index, _sl_draw,
+             color  = color.new(color.red, 30),
+             width  = 2,
+             style  = line.style_dashed,
+             extend = extend.right)
+else
+    line.delete(ln_tp)
+    line.delete(ln_sl)
+
+// =====================================================================
+// ■ ラウンドナンバー水平線の描画（最終バーのみ）
+// =====================================================================
+if i_show_rn_lines and barstate.islast
+    _base = math.round(close)
+    for _offset = -i_rn_range to i_rn_range
+        _rn_level = float(_base + _offset)
+        line.new(
+             x1     = bar_index - 100,
+             y1     = _rn_level,
+             x2     = bar_index,
+             y2     = _rn_level,
+             extend = extend.both,
+             color  = color.new(color.gray, 70),
+             width  = 1,
+             style  = line.style_dotted)
+        label.new(
+             x         = bar_index + 5,
+             y         = _rn_level,
+             text      = str.tostring(_rn_level, "#.00"),
+             color     = color.new(color.gray, 80),
+             textcolor = color.new(color.gray, 40),
+             style     = label.style_label_left,
+             size      = size.tiny)
+
+// =====================================================================
+// ■ 情報テーブル（画面右上）
+// =====================================================================
+var table info_table = table.new(
+     position.top_right, 2, 10,
+     bgcolor      = color.new(color.black, 70),
+     border_color = color.new(color.gray, 50),
+     border_width = 1)
+
+if barstate.islast and i_show_table
+    table.cell(info_table, 0, 0, "ラウナン6 状態",
+         bgcolor = color.new(color.blue, 60), text_color = color.white, text_size = size.small)
+    table.cell(info_table, 1, 0, "", bgcolor = color.new(color.blue, 60))
+
+    table.cell(info_table, 0, 1, "ポジション方向", text_color = color.gray, text_size = size.tiny)
+    _dir_str = state_direction ==  1 ? "ロング ▲" :
+               state_direction == -1 ? "ショート ▼" : "なし"
+    _dir_col = state_direction ==  1 ? color.new(color.green, 30) :
+               state_direction == -1 ? color.new(color.red,   30) :
+                                       color.new(color.gray,  50)
+    table.cell(info_table, 1, 1, _dir_str, text_color = _dir_col, text_size = size.tiny)
+
+    table.cell(info_table, 0, 2, "対象キリ番", text_color = color.gray, text_size = size.tiny)
+    table.cell(info_table, 1, 2,
+         na(state_target_rn) ? "---" : str.tostring(state_target_rn, "#.00"),
+         text_color = color.white, text_size = size.tiny)
+
+    table.cell(info_table, 0, 3, "エントリー数", text_color = color.gray, text_size = size.tiny)
+    table.cell(info_table, 1, 3,
+         str.tostring(state_entry_count) + " / " + str.tostring(i_max_entries),
+         text_color = color.yellow, text_size = size.tiny)
+
+    table.cell(info_table, 0, 4, "初回EP", text_color = color.gray, text_size = size.tiny)
+    table.cell(info_table, 1, 4,
+         na(state_entry_price_base) ? "---" : str.tostring(state_entry_price_base, "#.000"),
+         text_color = color.white, text_size = size.tiny)
+
+    table.cell(info_table, 0, 5, "最近接EP", text_color = color.gray, text_size = size.tiny)
+    table.cell(info_table, 1, 5,
+         na(state_nearest_entry_price) ? "---" : str.tostring(state_nearest_entry_price, "#.000"),
+         text_color = color.white, text_size = size.tiny)
+
+    table.cell(info_table, 0, 6, "到達済みナンピン価格", text_color = color.gray, text_size = size.tiny)
+    table.cell(info_table, 1, 6,
+         na(state_nappin_reached) ? "---" : str.tostring(state_nappin_reached, "#.000"),
+         text_color = color.orange, text_size = size.tiny)
+
+    _rn_dir_tbl  = -state_direction
+    _next_np     = na(state_entry_price_base) or state_nappin_next_index == 0 ? na :
+                   state_entry_price_base + _rn_dir_tbl * pip_to_price(i_nappin_interval * float(state_nappin_next_index))
+    table.cell(info_table, 0, 7, "次ナンピン価格", text_color = color.gray, text_size = size.tiny)
+    table.cell(info_table, 1, 7,
+         na(_next_np) ? "---" : str.tostring(_next_np, "#.000"),
+         text_color = color.lime, text_size = size.tiny)
+
+    table.cell(info_table, 0, 8, "セッション", text_color = color.gray, text_size = size.tiny)
+    _sess_ok = entry_filter_ok()
+    table.cell(info_table, 1, 8,
+         _sess_ok ? "取引可 ✓" : "フィルター中 ✗",
+         text_color = _sess_ok ? color.green : color.red, text_size = size.tiny)
+
+    table.cell(info_table, 0, 9, "当日使用済みライン", text_color = color.gray, text_size = size.tiny)
+    table.cell(info_table, 1, 9,
+         str.tostring(array.size(used_rn_today)) + "本",
+         text_color = color.white, text_size = size.tiny)
+
+if barstate.islast and not i_show_table
+    table.clear(info_table, 0, 0, 1, 9)
+
+// =====================================================================
+// ■ ラベル色凡例（コメント）
+// =====================================================================
+// ▼ 赤系     = ショート初回エントリー / 損切り(SL)
+// ▲ 緑系     = ロング初回エントリー  / 利確(TP)
+// オレンジ系 = ショートナンピン
+// ライム系   = ロングナンピン
+// 点線灰色   = ラウンドナンバーライン
+// 緑破線     = 現在のTP価格ライン
+// 赤破線     = 現在のSL価格ライン
+// 紫ラベル   = デバッグ情報（i_show_debug=trueの時のみ）
